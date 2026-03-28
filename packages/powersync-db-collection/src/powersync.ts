@@ -287,6 +287,11 @@ export function powerSyncCollectionOptions<
    */
   const pendingOperationStore = PendingOperationStore.GLOBAL
   // Keep the tracked table unique in case of multiple tabs.
+  // Tracks whether the diff trigger (and its tracking table) has been created.
+  // In on-demand mode, the tracking table is only created on the first loadSubset()
+  // call. flushDiffRecordsWithContext must skip if the table doesn't exist yet.
+  let trackingTableCreated = false
+
   const trackedTableName = `__${viewName}_tracking_${Math.floor(
     Math.random() * 0xffffffff,
   )
@@ -330,7 +335,7 @@ export function powerSyncCollectionOptions<
       }) {
         const { setupContext, when, writeType, batchQuery, onReady } = options
 
-        return await database.triggers.createDiffTrigger({
+        const result = await database.triggers.createDiffTrigger({
           source: viewName,
           destination: trackedTableName,
           setupContext,
@@ -364,6 +369,8 @@ export function powerSyncCollectionOptions<
             },
           },
         })
+        trackingTableCreated = true
+        return result
       }
 
       async function flushDiffRecords(): Promise<void> {
@@ -383,6 +390,12 @@ export function powerSyncCollectionOptions<
       async function flushDiffRecordsWithContext(
         context: LockContext,
       ): Promise<void> {
+        // Skip if the tracking table hasn't been created yet.
+        // In on-demand mode, the table is only created on the first loadSubset() call.
+        // The onChange handler registered in start() can fire before that happens.
+        if (!trackingTableCreated) {
+          return
+        }
         try {
           begin()
           const operations = await context.getAll<TriggerDiffRecord>(
@@ -452,11 +465,13 @@ export function powerSyncCollectionOptions<
         // If the abort controller was aborted while processing the request above
         if (abortController.signal.aborted) {
           await disposeTracking?.()
+          trackingTableCreated = false
         } else {
           abortController.signal.addEventListener(
             `abort`,
             async () => {
               await disposeTracking?.()
+              trackingTableCreated = false
             },
             { once: true },
           )
@@ -532,7 +547,10 @@ export function powerSyncCollectionOptions<
           if (activeWhereExpressions.length === 0) {
             await database.writeLock(async (ctx) => {
               await flushDiffRecordsWithContext(ctx)
-              await disposeTracking?.({ context: ctx })
+              if (disposeTracking) {
+                await disposeTracking({ context: ctx })
+                trackingTableCreated = false
+              }
             })
             return
           }
